@@ -148,7 +148,9 @@ public final class TridenteSoul extends JavaPlugin implements Listener {
             for (ItemStack it : e.getInventory().getMatrix())
                 if (id(it) != null) { e.getInventory().setResult(null); return; }
         } else if (isWeapon(id(r.getResult()))) {
-            if (e.getView().getPlayer() instanceof Player p && !matches(p, id(r.getResult()))) e.getInventory().setResult(null);
+            Player p = (Player) e.getView().getPlayer();
+            e.getInventory().setResult(WEAPONS.stream().filter(w -> w.soul() == soul(p))
+                    .findFirst().map(this::weaponItem).orElse(null));
         } else if (id(r.getResult()) != null && id(r.getResult()).equals("awakening_core")
                 && e.getView().getPlayer() instanceof Player p && num(p, "lv") < 5 && num(p, "mercy") < 5) {
             e.getInventory().setResult(null);
@@ -190,18 +192,21 @@ public final class TridenteSoul extends JavaPlugin implements Listener {
             new Weapon(Soul.INTEGRITY, "integrity_mace", Material.NETHERITE_SWORD, "Integrity Sword", "+3 damage saat menyerang sambil jatuh."),
             new Weapon(Soul.PERSEVERANCE, "perseverance_crossbow", Material.NETHERITE_SWORD, "Perseverance Sword", "Serangan memperlambat musuh 3 detik."));
 
+    private ItemStack weaponItem(Weapon w) {
+        ItemStack it = item(w.id(), w.base(), w.name());
+        ItemMeta m = it.getItemMeta();
+        m.lore(List.of(Component.text(w.info(), NamedTextColor.GRAY), Component.text("Khusus " + w.soul().title, NamedTextColor.GOLD)));
+        it.setItemMeta(m);
+        return it;
+    }
+
+    // Satu resep untuk semua jiwa; hasilnya diganti sesuai jiwa pembuatnya di craft()
     private void addWeapons() {
-        for (Weapon w : WEAPONS) {
-            ItemStack it = item(w.id(), w.base(), w.name());
-            ItemMeta m = it.getItemMeta();
-            m.lore(List.of(Component.text(w.info(), NamedTextColor.GRAY), Component.text("Khusus " + w.soul().title, NamedTextColor.GOLD)));
-            it.setItemMeta(m);
-            ShapedRecipe r = new ShapedRecipe(new NamespacedKey(this, w.id()), it);
-            r.shape(" F ", " X ", " F ");
-            r.setIngredient('F', new RecipeChoice.ExactChoice(fragment()));
-            r.setIngredient('X', w.base());
-            Bukkit.addRecipe(r);
-        }
+        ShapedRecipe r = new ShapedRecipe(new NamespacedKey(this, "soul_sword"), weaponItem(WEAPONS.get(0)));
+        r.shape("F", "X", "F");
+        r.setIngredient('F', new RecipeChoice.ExactChoice(fragment()));
+        r.setIngredient('X', Material.NETHERITE_SWORD);
+        Bukkit.addRecipe(r);
     }
 
     private boolean owns(Player p, String weapon) {
