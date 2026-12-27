@@ -1,0 +1,472 @@
+package id.tridente;
+
+import net.kyori.adventure.key.Key;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.title.Title;
+import org.bukkit.*;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.block.Block;
+import org.bukkit.command.*;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.entity.*;
+import org.bukkit.event.*;
+import org.bukkit.event.block.*;
+import org.bukkit.event.entity.*;
+import org.bukkit.event.inventory.PrepareItemCraftEvent;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.*;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+import org.bukkit.scoreboard.Team;
+import org.bukkit.util.Vector;
+
+import java.io.File;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
+
+public final class TridenteSoul extends JavaPlugin implements Listener {
+
+    enum Soul {
+        DETERMINATION("Determination", 5, 600, Color.RED, '\uE001'),
+        BRAVERY("Bravery", 16, 45, Color.ORANGE, '\uE002'),
+        JUSTICE("Justice", 16, 45, Color.YELLOW, '\uE003'),
+        KINDNESS("Kindness", 16, 60, Color.LIME, '\uE004'),
+        PATIENCE("Patience", 16, 60, Color.AQUA, '\uE005'),
+        INTEGRITY("Integrity", 16, 30, Color.BLUE, '\uE006'),
+        PERSEVERANCE("Perseverance", 15, 60, Color.PURPLE, '\uE007');
+
+        final String title; final int weight, cooldown; final Color color; final char glyph;
+        Soul(String t, int w, int cd, Color c, char g) { title = t; weight = w; cooldown = cd; color = c; glyph = g; }
+    }
+
+    private File file;
+    private FileConfiguration data;
+    private NamespacedKey itemKey;
+    private final Map<UUID, Long> sneakSince = new HashMap<>();
+    private final Map<UUID, Location> lastSeen = new HashMap<>();
+    private final Map<String, Long> killTimes = new HashMap<>();
+    private final Set<Block> webs = new HashSet<>();
+    private final Set<UUID> rolling = new HashSet<>();
+
+    @Override
+    public void onEnable() {
+        getDataFolder().mkdirs();
+        file = new File(getDataFolder(), "data.yml");
+        data = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
+        itemKey = new NamespacedKey(this, "item");
+        addRecipes();
+        getServer().getPluginManager().registerEvents(this, this);
+        Bukkit.getScheduler().runTaskTimer(this, this::passives, 20, 20);
+        Bukkit.getScheduler().runTaskTimer(this, this::mercyTick, 1200, 1200);
+        Bukkit.getScheduler().runTaskTimer(this, this::save, 6000, 6000);
+        Bukkit.getOnlinePlayers().forEach(this::refresh);
+    }
+
+    @Override
+    public void onDisable() {
+        webs.forEach(b -> { if (b.getType() == Material.COBWEB) b.setType(Material.AIR); });
+        save();
+    }
+
+    private void save() {
+        try { data.save(file); } catch (Exception e) { getLogger().severe("Gagal menyimpan: " + e.getMessage()); }
+    }
+
+    // ---------- data ----------
+    private String path(Player p, String k) { return p.getUniqueId() + "." + k; }
+    private int num(Player p, String k) { return data.getInt(path(p, k)); }
+    private void set(Player p, String k, Object v) { data.set(path(p, k), v); }
+    private Soul soul(Player p) {
+        String s = data.getString(path(p, "soul"));
+        return s == null ? null : Soul.valueOf(s);
+    }
+    private boolean active(Player p) { return soul(p) != null && num(p, "cracks") < 3; }
+    private boolean awakened(Player p) { return data.getBoolean(path(p, "awakened")); }
+    private boolean friend(Player owner, Player other) {
+        return data.getStringList(path(owner, "friends")).contains(other.getUniqueId().toString());
+    }
+    private long left(Player p, String k) {
+        return Math.max(0, (data.getLong(path(p, "cd." + k)) - System.currentTimeMillis() + 999) / 1000);
+    }
+    private void cooldown(Player p, String k, int seconds) {
+        set(p, "cd." + k, System.currentTimeMillis() + seconds * 1000L);
+    }
+    private int reduced(Player p, int seconds) { return (int) (seconds * (1 - 0.05 * num(p, "mercy"))); }
+    private double power(Player p) { return 1 + 0.05 * num(p, "lv"); }
+
+    // ---------- items ----------
+    private ItemStack item(String id, Material base, String name) {
+        ItemStack it = new ItemStack(base);
+        ItemMeta m = it.getItemMeta();
+        m.displayName(Component.text(name, NamedTextColor.LIGHT_PURPLE));
+        m.setItemModel(new NamespacedKey("tridente", id));
+        m.getPersistentDataContainer().set(itemKey, PersistentDataType.STRING, id);
+        it.setItemMeta(m);
+        return it;
+    }
+    private ItemStack fragment() { return item("soul_fragment", Material.PRISMARINE_CRYSTALS, "Soul Fragment"); }
+    private ItemStack core() { return item("awakening_core", Material.HEART_OF_THE_SEA, "Awakening Core"); }
+    private String id(ItemStack it) {
+        if (it == null || !it.hasItemMeta()) return null;
+        return it.getItemMeta().getPersistentDataContainer().get(itemKey, PersistentDataType.STRING);
+    }
+
+    private void addRecipes() {
+        ShapedRecipe f = new ShapedRecipe(new NamespacedKey(this, "soul_fragment"), fragment());
+        f.shape("DGD", "GEG", "DGD");
+        f.setIngredient('D', Material.DIAMOND);
+        f.setIngredient('G', Material.GOLD_BLOCK);
+        f.setIngredient('E', Material.ECHO_SHARD);
+        Bukkit.addRecipe(f);
+        ShapedRecipe c = new ShapedRecipe(new NamespacedKey(this, "awakening_core"), core());
+        c.shape("FNF", "NBN", "FNF");
+        c.setIngredient('F', new RecipeChoice.ExactChoice(fragment()));
+        c.setIngredient('N', Material.NETHERITE_INGOT);
+        c.setIngredient('B', Material.DRAGON_BREATH);
+        Bukkit.addRecipe(c);
+    }
+
+    @EventHandler
+    public void craft(PrepareItemCraftEvent e) {
+        Recipe r = e.getRecipe();
+        if (r == null) return;
+        boolean ours = r instanceof Keyed k && k.getKey().getNamespace().equals(itemKey.getNamespace());
+        if (!ours) {
+            for (ItemStack it : e.getInventory().getMatrix())
+                if (id(it) != null) { e.getInventory().setResult(null); return; }
+        } else if (id(r.getResult()) != null && id(r.getResult()).equals("awakening_core")
+                && e.getView().getPlayer() instanceof Player p && num(p, "lv") < 5 && num(p, "mercy") < 5) {
+            e.getInventory().setResult(null);
+        }
+    }
+
+    @EventHandler
+    public void use(PlayerInteractEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND || !e.getAction().isRightClick()) return;
+        String id = id(e.getItem());
+        if (id == null) return;
+        e.setCancelled(true);
+        Player p = e.getPlayer();
+        if (soul(p) == null) return;
+        if (id.equals("soul_fragment") && num(p, "cracks") > 0) {
+            set(p, "cracks", num(p, "cracks") - 1);
+            msg(p, "Retakan diperbaiki. Sisa: " + num(p, "cracks"));
+        } else if (id.equals("awakening_core") && !awakened(p) && (num(p, "lv") >= 5 || num(p, "mercy") >= 5)) {
+            set(p, "awakened", true);
+            msg(p, "Jiwamu BANGKIT!");
+            p.playSound(p, Sound.UI_TOAST_CHALLENGE_COMPLETE, 1, 1);
+        } else return;
+        e.getItem().setAmount(e.getItem().getAmount() - 1);
+        save();
+    }
+
+    // ---------- commands ----------
+    @Override
+    public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+        String sub = a.length == 0 ? "" : a[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("set")) {
+            if (!s.isOp() || a.length < 3) { s.sendMessage("Khusus admin: /soul set <pemain> <jiwa>"); return true; }
+            Player t = Bukkit.getPlayerExact(a[1]);
+            Soul found = Arrays.stream(Soul.values()).filter(x -> x.name().equalsIgnoreCase(a[2])).findFirst().orElse(null);
+            if (t == null || found == null) { s.sendMessage("Pemain atau jiwa tidak ditemukan."); return true; }
+            set(t, "soul", found.name()); set(t, "awakened", false); refresh(t); save();
+            s.sendMessage("Selesai.");
+            return true;
+        }
+        if (!(s instanceof Player p)) return true;
+        switch (sub) {
+            case "roll" -> roll(p);
+            case "info" -> {
+                Soul so = soul(p);
+                if (so == null) msg(p, "Belum punya jiwa. Ketik /soul roll");
+                else msg(p, so.title + " | LV " + num(p, "lv") + " | Mercy " + num(p, "mercy")
+                        + " | Retakan " + num(p, "cracks") + "/3 | Awakening " + (awakened(p) ? "ya" : "belum"));
+            }
+            case "list" -> { for (Soul so : Soul.values()) msg(p, so.title + " " + so.weight + "%"); }
+            case "save" -> rewind(p);
+            case "friend" -> {
+                Player t = a.length > 1 ? Bukkit.getPlayerExact(a[1]) : null;
+                if (t == null || t == p) { msg(p, "/soul friend <pemain online>"); return true; }
+                List<String> list = data.getStringList(path(p, "friends"));
+                String u = t.getUniqueId().toString();
+                boolean removed = list.remove(u);
+                if (!removed) list.add(u);
+                set(p, "friends", list); save();
+                msg(p, t.getName() + (removed ? " dihapus dari teman." : " ditambahkan sebagai teman."));
+            }
+            default -> msg(p, "/soul roll, info, list, save, friend <nama>");
+        }
+        return true;
+    }
+
+    private void msg(Player p, String t) { p.sendMessage(Component.text("[Soul] " + t, NamedTextColor.LIGHT_PURPLE)); }
+
+    private void show(Player p, Soul so, String sub) {
+        p.showTitle(Title.title(
+                Component.text(String.valueOf(so.glyph), NamedTextColor.WHITE).font(Key.key("tridente", "souls")),
+                Component.text(sub)));
+    }
+
+    private void roll(Player p) {
+        if (soul(p) != null || rolling.contains(p.getUniqueId())) { msg(p, "Kamu sudah punya jiwa."); return; }
+        int n = ThreadLocalRandom.current().nextInt(100);
+        Soul result = null;
+        for (Soul so : Soul.values()) { n -= so.weight; if (n < 0) { result = so; break; } }
+        final Soul got = result;
+        set(p, "soul", got.name()); save(); // disimpan dulu supaya relog tidak bisa roll ulang
+        rolling.add(p.getUniqueId());
+        for (int i = 0; i < 20; i++) {
+            Soul frame = Soul.values()[i % 7];
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                show(p, frame, frame.title);
+                p.playSound(p, Sound.UI_BUTTON_CLICK, 0.5f, 1.5f);
+            }, i * 4L);
+        }
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            rolling.remove(p.getUniqueId());
+            if (!p.isOnline()) return;
+            show(p, got, "Jiwamu: " + got.title);
+            p.playSound(p, Sound.ENTITY_PLAYER_LEVELUP, 1, 1);
+            refresh(p);
+            if (got == Soul.DETERMINATION)
+                Bukkit.broadcast(Component.text(p.getName() + " mendapatkan DETERMINATION!", NamedTextColor.RED));
+        }, 85);
+    }
+
+    private void rewind(Player p) {
+        if (soul(p) != Soul.DETERMINATION || !active(p)) { msg(p, "Hanya untuk Determination yang aktif."); return; }
+        if (left(p, "save") > 0) { msg(p, "SAVE siap dalam " + left(p, "save") / 60 + " menit."); return; }
+        cooldown(p, "save", 86400); save();
+        Location at = p.getLocation(); double hp = p.getHealth();
+        msg(p, "SAVE! Kembali dalam 10 detik.");
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!p.isOnline() || p.isDead()) return;
+            p.teleport(at);
+            p.setHealth(Math.min(hp, p.getAttribute(Attribute.MAX_HEALTH).getValue()));
+            burst(p, Soul.DETERMINATION);
+        }, 200);
+    }
+
+    // ---------- skill (Shift + F) ----------
+    @EventHandler(ignoreCancelled = true)
+    public void cast(PlayerSwapHandItemsEvent e) {
+        Player p = e.getPlayer();
+        if (!p.isSneaking() || soul(p) == null) return;
+        e.setCancelled(true);
+        if (!active(p)) { msg(p, "Jiwamu retak. Perbaiki dengan Soul Fragment."); return; }
+        Soul so = soul(p);
+        if (so == Soul.DETERMINATION) { msg(p, "Refuse aktif otomatis. Ultimate: /soul save"); return; }
+        if (left(p, "skill") > 0) { p.sendActionBar(Component.text("Cooldown " + left(p, "skill") + " detik")); return; }
+        boolean aw = awakened(p);
+        Player target = p.getTargetEntity(30) instanceof Player t && !friend(p, t) ? t : null;
+        if ((so == Soul.JUSTICE || so == Soul.PERSEVERANCE || (so == Soul.PATIENCE && !aw)) && target == null) {
+            p.sendActionBar(Component.text("Bidik seorang musuh dulu")); return;
+        }
+        switch (so) {
+            case BRAVERY -> {
+                dash(p);
+                if (aw) Bukkit.getScheduler().runTaskLater(this, () -> dash(p), 15);
+            }
+            case JUSTICE -> {
+                effect(target, PotionEffectType.GLOWING, 10, 0);
+                if (aw) effect(target, PotionEffectType.WEAKNESS, 10, 0);
+            }
+            case KINDNESS -> {
+                double r = aw ? 12 : 6;
+                List<Player> group = new ArrayList<>(p.getWorld().getNearbyPlayers(p.getLocation(), r));
+                group.removeIf(o -> o != p && !friend(p, o));
+                for (Player o : group) {
+                    effect(o, PotionEffectType.ABSORPTION, 15, 1);
+                    effect(o, PotionEffectType.REGENERATION, 5, 1);
+                    burst(o, so);
+                }
+            }
+            case PATIENCE -> {
+                if (aw) {
+                    for (Player o : p.getWorld().getNearbyPlayers(p.getLocation(), 8))
+                        if (o != p && !friend(p, o)) effect(o, PotionEffectType.SLOWNESS, 3, 4);
+                } else effect(target, PotionEffectType.SLOWNESS, 3, 4);
+            }
+            case INTEGRITY -> {
+                p.setVelocity(p.getLocation().getDirection().multiply(0.6).setY(1.2));
+                if (aw) Bukkit.getScheduler().runTaskLater(this, () -> shockwave(p, 0), 10);
+            }
+            case PERSEVERANCE -> web(target, aw ? 1 : 0);
+            default -> { }
+        }
+        cooldown(p, "skill", reduced(p, so.cooldown));
+        burst(p, so);
+        p.playSound(p, Sound.ENTITY_EVOKER_CAST_SPELL, 1, 1.2f);
+    }
+
+    private void dash(Player p) {
+        if (!p.isOnline() || p.isDead()) return;
+        Vector v = p.getLocation().getDirection().multiply(1.6);
+        v.setY(Math.min(v.getY(), 0.4) + 0.2);
+        p.setVelocity(v);
+        Set<UUID> hit = new HashSet<>();
+        for (int i = 0; i < 8; i++)
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                for (Entity en : p.getNearbyEntities(1.5, 1.5, 1.5))
+                    if (en instanceof LivingEntity le && !(en instanceof Player o && friend(p, o)) && hit.add(en.getUniqueId()))
+                        le.damage(4 * power(p), p);
+            }, i);
+    }
+
+    private void shockwave(Player p, int ticks) {
+        if (!p.isOnline() || p.isDead() || ticks > 200) return;
+        if (!p.isOnGround()) { Bukkit.getScheduler().runTaskLater(this, () -> shockwave(p, ticks + 2), 2); return; }
+        for (Entity en : p.getNearbyEntities(4, 2, 4))
+            if (en instanceof LivingEntity le && !(en instanceof Player o && friend(p, o))) {
+                le.damage(4 * power(p), p);
+                le.setVelocity(new Vector(0, 0.6, 0));
+            }
+        burst(p, Soul.INTEGRITY);
+    }
+
+    private void web(Player t, int radius) {
+        List<Block> placed = new ArrayList<>();
+        for (int x = -radius; x <= radius; x++)
+            for (int z = -radius; z <= radius; z++) {
+                Block b = t.getLocation().getBlock().getRelative(x, 0, z);
+                if (b.getType() == Material.AIR) { b.setType(Material.COBWEB, false); webs.add(b); placed.add(b); }
+            }
+        Bukkit.getScheduler().runTaskLater(this, () -> placed.forEach(b -> {
+            if (webs.remove(b) && b.getType() == Material.COBWEB) b.setType(Material.AIR, false);
+        }), 100);
+    }
+
+    @EventHandler
+    public void breakWeb(BlockBreakEvent e) { if (webs.contains(e.getBlock())) e.setDropItems(false); }
+
+    @EventHandler
+    public void flow(BlockFromToEvent e) { if (webs.contains(e.getToBlock())) e.setCancelled(true); }
+
+    private void effect(Player p, PotionEffectType type, int seconds, int amp) {
+        p.addPotionEffect(new PotionEffect(type, seconds * 20, amp));
+    }
+
+    private void burst(Player p, Soul so) {
+        p.getWorld().spawnParticle(Particle.DUST, p.getLocation().add(0, 2.2, 0), 30, 0.4, 0.3, 0.4, 0,
+                new Particle.DustOptions(so.color, 1.3f));
+    }
+
+    // ---------- pasif ----------
+    private void passives() {
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (!active(p)) continue;
+            Soul so = soul(p);
+            if (so == Soul.DETERMINATION && p.getHealth() <= 6) effect(p, PotionEffectType.REGENERATION, 3, 0);
+            if (so == Soul.BRAVERY && p.getHealth() <= 8) effect(p, PotionEffectType.STRENGTH, 3, 0);
+            for (Player o : p.getWorld().getNearbyPlayers(p.getLocation(), 8)) {
+                if (o == p || !active(o) || !friend(p, o)) continue;
+                Soul other = soul(o);
+                if (pair(so, other, Soul.BRAVERY, Soul.KINDNESS)) effect(p, PotionEffectType.REGENERATION, 3, 0);
+                if (pair(so, other, Soul.JUSTICE, Soul.PATIENCE)) effect(p, PotionEffectType.SPEED, 3, 0);
+                if (pair(so, other, Soul.INTEGRITY, Soul.PERSEVERANCE)) effect(p, PotionEffectType.RESISTANCE, 3, 0);
+            }
+        }
+    }
+
+    private boolean pair(Soul a, Soul b, Soul x, Soul y) { return (a == x && b == y) || (a == y && b == x); }
+
+    private void refresh(Player p) {
+        int lv = num(p, "lv");
+        p.getAttribute(Attribute.MAX_HEALTH).setBaseValue(20 - (lv >= 2 ? 2 : 0) - (lv >= 4 ? 2 : 0));
+        p.getAttribute(Attribute.KNOCKBACK_RESISTANCE).setBaseValue(active(p) && soul(p) == Soul.PERSEVERANCE ? 0.4 : 0);
+        var board = Bukkit.getScoreboardManager().getMainScoreboard();
+        Team red = board.getTeam("tridente_red");
+        if (red == null) { red = board.registerNewTeam("tridente_red"); red.color(NamedTextColor.RED); }
+        if (lv >= 4) red.addEntry(p.getName()); else red.removeEntry(p.getName());
+    }
+
+    @EventHandler public void join(PlayerJoinEvent e) {
+        refresh(e.getPlayer());
+        if (soul(e.getPlayer()) == null) msg(e.getPlayer(), "Ketik /soul roll untuk mendapatkan jiwamu!");
+    }
+
+    @EventHandler public void sneak(PlayerToggleSneakEvent e) {
+        if (e.isSneaking()) sneakSince.put(e.getPlayer().getUniqueId(), System.currentTimeMillis());
+        else sneakSince.remove(e.getPlayer().getUniqueId());
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void hunger(FoodLevelChangeEvent e) {
+        if (e.getEntity() instanceof Player p && active(p) && soul(p) == Soul.KINDNESS
+                && e.getFoodLevel() < p.getFoodLevel() && ThreadLocalRandom.current().nextBoolean())
+            e.setCancelled(true);
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGH)
+    public void bonus(EntityDamageByEntityEvent e) {
+        if (e.getDamager() instanceof AbstractArrow ar && ar.getShooter() instanceof Player p
+                && active(p) && soul(p) == Soul.JUSTICE)
+            e.setDamage(e.getDamage() * 1.15);
+        if (e.getDamager() instanceof Player p && active(p) && soul(p) == Soul.PATIENCE) {
+            Long since = sneakSince.get(p.getUniqueId());
+            if (since != null && System.currentTimeMillis() - since >= 3000) e.setDamage(e.getDamage() * 1.15);
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    public void damage(EntityDamageEvent e) {
+        if (!(e.getEntity() instanceof Player p) || !active(p)) return;
+        Soul so = soul(p);
+        if (so == Soul.INTEGRITY && e.getCause() == EntityDamageEvent.DamageCause.FALL) { e.setCancelled(true); return; }
+        if (so != Soul.DETERMINATION || e.getFinalDamage() < p.getHealth() || left(p, "refuse") > 0) return;
+        if (e.getCause() == EntityDamageEvent.DamageCause.VOID || e.getCause() == EntityDamageEvent.DamageCause.KILL) return;
+        if (p.getInventory().getItemInMainHand().getType() == Material.TOTEM_OF_UNDYING
+                || p.getInventory().getItemInOffHand().getType() == Material.TOTEM_OF_UNDYING) return;
+        e.setCancelled(true);
+        p.setHealth(4);
+        cooldown(p, "refuse", reduced(p, so.cooldown));
+        if (awakened(p)) effect(p, PotionEffectType.RESISTANCE, 5, 0);
+        burst(p, so);
+        msg(p, "Tapi jiwamu menolak menyerah!");
+    }
+
+    // ---------- LV, Mercy, retakan ----------
+    @EventHandler
+    public void death(PlayerDeathEvent e) {
+        Player v = e.getPlayer();
+        Player k = v.getKiller();
+        if (soul(v) != null) {
+            set(v, "cracks", Math.min(3, num(v, "cracks") + 1));
+            set(v, "lv", Math.max(0, num(v, "lv") - 1));
+        }
+        if (k != null && k != v && soul(k) != null) {
+            String key = k.getUniqueId() + ":" + v.getUniqueId();
+            long now = System.currentTimeMillis();
+            if (now - killTimes.getOrDefault(key, 0L) > 3_600_000) {
+                killTimes.put(key, now);
+                set(k, "lv", Math.min(5, num(k, "lv") + 1));
+            }
+            set(k, "mercy", Math.max(0, num(k, "mercy") - 1));
+            set(k, "minutes", 0);
+            refresh(k);
+        }
+        save();
+    }
+
+    @EventHandler public void respawn(PlayerRespawnEvent e) {
+        Bukkit.getScheduler().runTask(this, () -> refresh(e.getPlayer()));
+    }
+
+    private void mercyTick() {
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            Location now = p.getLocation(), before = lastSeen.put(p.getUniqueId(), now);
+            if (soul(p) == null || before == null || before.equals(now)) continue; // AFK
+            int m = num(p, "minutes") + 1;
+            if (m >= 180) {
+                m = 0;
+                set(p, "mercy", Math.min(5, num(p, "mercy") + 1));
+                msg(p, "Mercy sekarang " + num(p, "mercy"));
+            }
+            set(p, "minutes", m);
+        }
+    }
+}
